@@ -7,7 +7,7 @@ const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8"
 
 // Render one actual component at a time. Keep each render's event handlers so
 // tests can dispatch two UI actions before React would commit the next render.
-function fixture({ quote = "", draft = "", handoffId, values = new Map() } = {}) {
+function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelViews = {}, fresh = false } = {}) {
 	let definition;
 	let active;
 	let storageBlocked = false;
@@ -42,7 +42,11 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map() } = {})
 				});
 			}
 		},
-		useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+		useSyncExternalStore(subscribe, getSnapshot) {
+			const frame = active;
+			react.useEffect(() => subscribe(() => { frame.storeUpdates += 1; }), [subscribe]);
+			return getSnapshot();
+		},
 		useMemo: (fn) => fn(),
 		useCallback: (fn) => fn
 	};
@@ -69,10 +73,13 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map() } = {})
 	const listSnapshot = { byId: {}, ids: [] };
 	const sidebar = { focus() {}, active: () => ({ id: "tab" }), openTab() { assert.fail("live panel must be reused"); } };
 	let open;
+	const modelCalls = [];
+	const modelRpc = { selectModel: async (request) => { modelCalls.push(request); return { ok: true }; } };
 	const ctx = {
 		get: (name) => ({
 			conversation: { input: { for: () => hostInput } },
-			sidebarRight: sidebar
+			sidebarRight: sidebar,
+			"remote.session": modelRpc
 		})[name],
 		provide: (_name, service) => { open = service.open; return () => {}; },
 		sessions: {
@@ -99,6 +106,7 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map() } = {})
 		let index;
 		const frame = {
 			effects: [],
+			storeUpdates: 0,
 			cell(make) {
 				const i = index++;
 				return hooks[i] ?? (hooks[i] = make());
@@ -118,13 +126,33 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map() } = {})
 	}
 	const session = { prompt: async () => ({ ok: true }) };
 	const sideB = { prompt: async () => ({ ok: true }) };
-	const bindings = { "side-a": { session, ctx: {} }, "side-b": { session: sideB, ctx: {} } };
+	const parent = { getSnapshot: () => ({ nodes: [{ seq: 1 }] }) };
+	const bindings = { parent: { session: parent, ctx: {} }, "side-a": { session, ctx: {} }, "side-b": { session: sideB, ctx: {} } };
+	const setModelViews = {};
+	for (const [id, binding] of Object.entries(bindings)) {
+		let value = modelViews[id];
+		const listeners = new Set();
+		const face = {
+			getSnapshot: () => value,
+			subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; }
+		};
+		binding.session.projections = { faceOf: (name) => name === "modelSelection" ? face : undefined };
+		setModelViews[id] = (next) => {
+			value = next;
+			for (const listener of listeners) listener();
+		};
+	}
+	ctx.sessions.fork = async ({ sessionId }) => {
+		assert.equal(sessionId, "parent");
+		return "side-a";
+	};
 	ctx.sessions.binding = (id) => bindings[id];
-	const panelFrame = renderComponent(panel, {
+	const mountPanel = () => renderComponent(panel, {
 		ctx, sessionId: "parent", useTabInfo: () => ({
-			tab: { id: "tab", navigation: { params: { parentSessionId: "parent", childId: "side-a", quote, draft, handoffId } } }
+			tab: { id: "tab", navigation: { params: { parentSessionId: "parent", childId: fresh ? undefined : "side-a", quote, draft, handoffId } } }
 		})
 	});
+	let panelFrame = mountPanel();
 	panelFrame.render();
 	function panelBody() { return panelFrame.render(); }
 	function findComposer(id) {
@@ -135,7 +163,13 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map() } = {})
 		assert.fail("host slot should render the side composer for " + id);
 	}
 	return {
-		native, values, session, sideB, panelBody,
+		native, values, session, sideB, panelBody, modelCalls,
+		setModelView: (id, value) => setModelViews[id](value),
+		reopenPanel() {
+			panelFrame.unmount();
+			panelFrame = mountPanel();
+			panelFrame.render();
+		},
 		get composer() { return findComposer("side-a"); },
 		setCurrent: (id) => { current = id; },
 		importDraft: (text) => open("parent", text),
@@ -164,6 +198,7 @@ function find(node, predicate) {
 	if (node === null || typeof node !== "object") return null;
 	return predicate(node) ? node : find(node.children, predicate);
 }
+const modelLabel = (nodes) => find(nodes, (n) => n.props.className === "dsh-sidechat-model").children[0];
 const field = (nodes) => find(nodes, (n) => n.type === "textarea");
 const sendButton = (nodes) => find(nodes, (n) => n.props.className === "dsh-sidechat-send");
 const enter = { key: "Enter", preventDefault() {} };
@@ -391,4 +426,67 @@ test("an existing plain-text draft migrates without losing new imports", async (
 	sendButton(f.render().render()).props.onClick();
 	await flush();
 	assert.deepEqual(prompts.map((p) => p.text), ["> quote\n\nexisting draft"]);
+});
+
+const modelChoice = (model) => ({ provider: "fixture", model });
+
+test("switching or reopening a side thread shows its saved next model without rewriting it", async () => {
+	const f = fixture({ modelViews: {
+		parent: { next: modelChoice("parent-A") },
+		"side-a": { next: modelChoice("side-B"), lastUsed: modelChoice("old-B") },
+		"side-b": { next: null, lastUsed: modelChoice("side-C") },
+	} });
+	const a = f.render();
+	assert.equal(modelLabel(a.render()), "side-B");
+	await flush();
+	a.unmount();
+	assert.equal(f.switchTo("side-b"), true);
+	const b = f.render({ childId: "side-b" });
+	assert.equal(modelLabel(b.render()), "side-C");
+	await flush();
+	b.unmount();
+	assert.equal(f.switchTo("side-a"), true);
+	const returned = f.render();
+	assert.equal(modelLabel(returned.render()), "side-B");
+	returned.unmount();
+	f.reopenPanel();
+	const reopened = f.render();
+	assert.equal(modelLabel(reopened.render()), "side-B");
+	await flush();
+	assert.deepEqual(f.modelCalls, [], "attaching to an existing child must not copy the parent model");
+});
+
+test("the chip follows projection updates and only falls back to the parent before a child choice", () => {
+	const f = fixture({ modelViews: { parent: { next: modelChoice("parent-A") } } });
+	const view = f.render();
+	assert.equal(modelLabel(view.render()), "parent-A");
+	f.setModelView("parent", { next: modelChoice("parent-B") });
+	assert.equal(view.storeUpdates, 1);
+	assert.equal(modelLabel(view.render()), "parent-B");
+	f.setModelView("side-a", { next: modelChoice("side-C") });
+	assert.equal(view.storeUpdates, 2);
+	assert.equal(modelLabel(view.render()), "side-C");
+	f.setModelView("parent", { next: modelChoice("parent-D") });
+	assert.equal(modelLabel(view.render()), "side-C");
+	view.unmount();
+	const updatesBefore = view.storeUpdates;
+	f.setModelView("side-a", { next: modelChoice("side-E") });
+	assert.equal(view.storeUpdates, updatesBefore);
+});
+
+test("a new fork inherits the parent model and effort once", async () => {
+	const f = fixture({ fresh: true, modelViews: {
+		parent: { next: { ...modelChoice("parent-A"), reasoningEffort: "high" } },
+	} });
+	await flush();
+	const view = f.render();
+	assert.equal(modelLabel(view.render()), "parent-A");
+	await flush();
+	view.unmount();
+	f.reopenPanel();
+	f.render().render();
+	await flush();
+	assert.deepEqual(f.modelCalls.map((request) => ({ ...request })), [{
+		sessionId: "side-a", provider: "fixture", model: "parent-A", reasoningEffort: "high"
+	}]);
 });
