@@ -735,3 +735,21 @@ test("permission presets come from the host catalog", async () => {
 	assert.equal(options[1].description, "no prompts");
 });
 
+
+test("context injections and host reminders never render as user messages", () => {
+	const events = [
+		{ type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "你好" }] } },
+		{ type: "user/message", data: { source: { kind: "plugin:dsh-turn-notify" }, content: [{ type: "text", text: "<system-reminder>session context</system-reminder>" }] } },
+		{ type: "user/message", data: { source: { kind: "context" }, content: [{ type: "text", text: "host reminder" }] } },
+		{ type: "context/message", data: { content: [{ type: "text", text: "old spelling" }] } },
+		{ type: "assistant/message", data: { message: { content: [{ type: "text", text: "answer" }] } } }
+	];
+	const rows = mod.__test.rowsFromEvents(events, 0);
+	assert.deepEqual(rows.map((row) => row.kind + ":" + row.text), ["user:你好", "assistant:answer"]);
+	// A reminder riding inside human content is stripped, not dropped.
+	const mixed = [{ type: "user/message", data: { source: { kind: "user" }, content: [
+		{ type: "text", text: "<system-reminder>x</system-reminder>\nreal question" }
+	] } }];
+	assert.deepEqual(mod.__test.rowsFromEvents(mixed, 0)[0].text, "real question");
+});
+
