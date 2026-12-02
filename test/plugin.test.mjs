@@ -86,6 +86,7 @@ test("apply registers the panel, header, selection and conversation seats", () =
 	assert.deepEqual(names, [
 		"conversation.chat.text-interaction",
 		"conversation.session.header.utilities",
+		"conversation.user.text.node",
 		"sidebar.right.pane.tab",
 		"sidebar.right.pane.tab.title"
 	]);
