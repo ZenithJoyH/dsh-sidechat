@@ -776,3 +776,17 @@ test("leading blank lines around the metadata are also removed", () => {
 	assert.equal(mod.__test.stripRuntimeNoise(padded), "问题正文");
 });
 
+
+test("only threads with a composer-typed message count as real conversations", () => {
+	const events = [
+		{ type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "hello" }] } }
+	];
+	const live = { eventSource: { getSnapshot: () => ({ entries: events.map((event) => ({ event })) }) } };
+	const untouched = { eventSource: { getSnapshot: () => ({ entries: [
+		{ event: { type: "user/message", data: { source: { kind: "plugin:x" }, content: [{ type: "text", text: "<system-reminder>s</system-reminder>" }] } } }
+	] }) } };
+	assert.equal(mod.__test.hasOwnUserMessage(live), true);
+	assert.equal(mod.__test.hasOwnUserMessage(untouched), false);
+	assert.equal(mod.__test.hasOwnUserMessage(undefined), false);
+});
+
