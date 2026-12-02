@@ -753,3 +753,25 @@ test("context injections and host reminders never render as user messages", () =
 	assert.deepEqual(mod.__test.rowsFromEvents(mixed, 0)[0].text, "real question");
 });
 
+
+test("the runtime bookkeeping lines are stripped from user turns", () => {
+	const noisy = [
+		"Time sampled while preparing turn 22, step 1: 2026-12-01T11:37:40+08:00[Asia/Shanghai]",
+		"Browser time zone for this request: Asia/Shanghai. Interpret otherwise-unqualified dates and times in this zone.",
+		"Elapsed since the preceding model-visible message: 6m 28s.",
+		"",
+		"这两个参数是干什么用的?"
+	].join("\n");
+	assert.equal(mod.__test.stripRuntimeNoise(noisy), "这两个参数是干什么用的?");
+});
+
+test("ordinary user text passes through untouched", () => {
+	assert.equal(mod.__test.stripRuntimeNoise("为什么会不均匀?"), "为什么会不均匀?");
+	assert.equal(mod.__test.stripRuntimeNoise(""), "");
+});
+
+test("leading blank lines around the metadata are also removed", () => {
+	const padded = "\n\nTime sampled while preparing turn 3, step 2: 2026-12-01T09:00:00+08:00[Asia/Shanghai]\n\n问题正文";
+	assert.equal(mod.__test.stripRuntimeNoise(padded), "问题正文");
+});
+
