@@ -264,7 +264,8 @@ export async function startHarness({ autoReview = false, ptc = false, freshTimeC
 	try {
 		llm = await createProvider();
 		const home = join(directory, "dsh-home");
-		const workspace = join(directory, "workspace");
+		const documentsDirectory = join(directory, "documents");
+		const workspace = join(documentsDirectory, "deepseek-harness", "default-workspace");
 		const profile = join(home, "profiles", "web");
 		await mkdir(workspace, { recursive: true });
 		await mkdir(join(profile, "node_modules"), { recursive: true });
@@ -282,6 +283,7 @@ export async function startHarness({ autoReview = false, ptc = false, freshTimeC
 			writeFile(join(profile, "cordis.yml"), "[]\n"),
 			// JSON is valid YAML and keeps dynamic values out of YAML interpolation.
 			writeFile(join(profile, "cordis.patch.yml"), JSON.stringify([
+				{ id: "workspace-controller", config: { documentsDirectory } },
 				{ id: "agent-default-model", config: { provider, model } },
 				...(freshTimeContext ? [{ insert: [{
 					id: "sidechat-test-time-context", name: "@deepseek-ai/dsh-time-context", config: { refreshIntervalMs: 0 }
