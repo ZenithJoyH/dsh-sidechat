@@ -51,7 +51,7 @@ function fakeContext(options = {}) {
 			const injected = {
 				get: (name) => name === "sidebarRightTabs" ? {
 					register(definition) { calls.tabTypes.push(definition); return () => {}; }
-				} : undefined
+				} : ctx.get(name)
 			};
 			const dispose = callback(injected);
 			return dispose ?? (() => {});
@@ -110,10 +110,8 @@ test("the header entry renders a button for a current session", () => {
 	mod.apply(ctx);
 	const header = calls.registers.find((entry) => entry.options.name === "conversation.session.header.utilities");
 	const node = header.component({ ctx });
-	assert.equal(node.type, "span", "the entry wraps a button and its picker");
-	const button = node.children[0];
-	assert.equal(button.type, "button");
-	assert.equal(button.props.title, "Fork this conversation into a side chat");
+	assert.equal(node.type, "button");
+	assert.equal(node.props.title, "Open side chat");
 });
 
 test("copy follows the host locale and registered dictionaries", () => {
@@ -126,7 +124,7 @@ test("copy follows the host locale and registered dictionaries", () => {
 	localeSnapshot.active = "zh-CN";
 	assert.equal(type.title("x"), "侧聊");
 	const header = calls.registers.find((entry) => entry.options.name === "conversation.session.header.utilities");
-	assert.equal(header.component({ ctx }).children[0].props.title, "从当前会话分叉一个侧边聊天");
+	assert.equal(header.component({ ctx }).props.title, "打开侧聊");
 });
 
 test("without a locale service the browser language decides", () => {
@@ -264,6 +262,18 @@ test("the inherited-history gate cuts exactly at the fork boundary", () => {
 	assert.equal(mod.__test.isInheritedNode({ kind: "assistant", seq: 6 }, 5), false);
 	assert.equal(mod.__test.isInheritedNode({ kind: "assistant", seq: 6 }, null), false);
 	assert.equal(mod.__test.isInheritedNode({ kind: "assistant" }, 5), false);
+});
+
+test("session readings follow the host's four usage buckets and context-pressure projection", () => {
+	const { sessionReadings } = mod.__test;
+	assert.deepEqual(sessionReadings(), { speed: null, tokens: 0, cacheHit: null, context: null });
+	assert.deepEqual(sessionReadings(
+		{ decodeTokens: 120, decodeMs: 1500 },
+		{ uncachedInputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 100, outputTokens: 50 },
+		{ projectedTokens: 500, pressureTokens: 400, contextWindow: 1000 }
+	), { speed: 80, tokens: 550, cacheHit: 60, context: 50 });
+	assert.equal(sessionReadings(undefined, undefined, { pressureTokens: 1500, contextWindow: 1000 }).context, 100);
+	assert.equal(sessionReadings(undefined, undefined, { pressureTokens: 100, contextWindow: 0 }).context, null);
 });
 
 
@@ -605,11 +615,10 @@ test("rows are sliced by inherited count, independent of seq numbering", () => {
 	const nodes = [{ seq: 401, kind: "user" }, { seq: 402, kind: "assistant" }, { seq: 1, kind: "user" }, { seq: 2, kind: "assistant" }];
 	// A fork that renumbers its own events: only the count rule is correct.
 	assert.deepEqual(mod.__test.sideRows({ nodes }, 500, 2).map((n) => n.seq), [1, 2]);
-	// Without a count every stored row is shown: a seq cut cannot be trusted to
-	// separate inherited rows from the thread's own ones.
-	assert.deepEqual(mod.__test.sideRows({ nodes }, 401, null).map((n) => n.seq), [401, 402, 1, 2]);
-	// With neither, everything is shown.
-	assert.equal(mod.__test.sideRows({ nodes }, null, null).length, 4);
+	assert.deepEqual(mod.__test.sideRows({ nodes }, 401, null).map((n) => n.seq), [402]);
+	assert.deepEqual(mod.__test.sideRows({ nodes }, null, null), []);
+	assert.equal(mod.__test.sideRows({ nodes }, null, null, true).length, 4);
+	assert.deepEqual(mod.__test.sideRows({ nodes, hasMore: true }, 401, 2).map((n) => n.seq), [402]);
 });
 
 
@@ -631,14 +640,14 @@ test("diagnostics report the numbers that decide the transcript", () => {
 		boundarySource: "fork-count",
 		childId: "abcdef123456"
 	});
-	assert.equal(info.summary, "诊断 · 继承 2 · 显示 2/4");
+	assert.equal(info.summary, "Diagnostics · inherited 2 · visible 2/4");
 	assert.match(info.detail, /child=abcdef12/);
 	assert.match(info.detail, /source=fork-count/);
 	assert.match(info.detail, /rows=2\/4/);
 	assert.match(info.detail, /running=true/);
 	// Unknown inputs stay explicit instead of reading as zero.
 	const unknown = mod.__test.diagnosticsOf({ snapshot: null, cut: null, inheritedCount: null, boundarySource: "", childId: "" });
-	assert.equal(unknown.summary, "诊断 · 继承 ? · 显示 0/0");
+	assert.equal(unknown.summary, "Diagnostics · inherited ? · visible 0/0");
 	assert.match(unknown.detail, /source=-/);
 	assert.match(unknown.detail, /boundary=null/);
 });
@@ -657,10 +666,11 @@ test("the durable event log renders messages and cuts at the inherited marker", 
 	const transcript = mod.__test.eventTranscript(events, 0);
 	assert.equal(transcript.source, "events-marker");
 	assert.deepEqual(transcript.rows.map((row) => row.text), ["side question", "side answer"]);
-	// No marker: the fallback index is applied.
-	const partial = mod.__test.eventTranscript([{ type: "user/message", data: { content: [{ type: "text", text: "x" }] } }], 1);
-	assert.deepEqual(partial.rows, []);
-	assert.equal(partial.source, "events-index");
+	const partial = [{ type: "user/message", seq: 70, data: { content: [{ type: "text", text: "side question" }] } }];
+	assert.deepEqual(mod.__test.eventTranscript(partial, { inheritedCount: 1 }, true).rows, []);
+	assert.equal(mod.__test.eventTranscript(partial, {}, true).source, "events-pending");
+	assert.equal(mod.__test.eventTranscript(partial, { eventCut: 69 }, true).rows[0].text, "side question");
+	assert.equal(mod.__test.eventTranscript(partial, {}, false).rows[0].text, "side question");
 });
 
 test("tool calls and failures surface as their own rows", () => {
@@ -679,6 +689,50 @@ test("tool calls and failures surface as their own rows", () => {
 	assert.equal(rows.length, 3);
 });
 
+
+test("turn process summaries use own activity, correlate PTC calls, and measure elapsed time", () => {
+	const call = (id, name, description) => ({
+		type: "tool-call", id, name, arguments: JSON.stringify({ description, code: "raw code is not a label" })
+	});
+	const event = (type, seq, time, data) => ({ type, seq, time, data });
+	const events = [
+		event("turn/start", 1, 1000, { turn: 1 }),
+		event("tool/call", 2, 1100, { turn: 1, callId: "inherited", name: "web_search" }),
+		event("session/end-seed", 3, 2000, { inherited: true }),
+		event("turn/start", 4, 4000, { turn: 2 }),
+		event("user/message", 5, 4100, { content: [{ type: "text", text: "own prompt" }] }),
+		event("assistant/message", 6, 4500, { turn: 2, message: { content: [call("program", "run_code", "prepare the fixture")] } }),
+		event("tool/call", 7, 4600, { turn: 2, callId: "program", name: "run_code" }),
+		event("tool/ptc-dispatch-start", 8, 4700, { subCallId: "command", name: "bash", arguments: { description: "read the fixture" } }),
+		event("tool/ptc-dispatch", 9, 4800, { subCallId: "command", name: "bash" }),
+		event("assistant/message", 10, 5000, { turn: 2, message: { content: [{ type: "text", text: "final answer" }] } }),
+		event("turn/end", 11, 788000, { turn: 2, reason: { kind: "completed" } })
+	];
+	const { rows, turns } = mod.__test.eventTranscript(events, {}, false);
+	assert.equal(turns.size, 1);
+	const group = mod.__test.transcriptGroups(rows, turns)[0];
+	assert.equal(group.rows[0].text, "own prompt");
+	assert.equal(group.rows.at(-1).text, "final answer");
+	assert.equal(group.turn.tools.size, 2);
+	assert.equal(group.turn.tools.get("program").detail, "prepare the fixture");
+	assert.equal(group.turn.tools.get("command").detail, "read the fixture");
+	assert.match(mod.__test.processSummary(group.turn.tools), /Ran code.*Ran commands/);
+	assert.equal(mod.__test.completedProcessLabel(group.turn), "Completed in 13m 4s");
+	assert.equal(mod.__test.completedProcessLabel({ ...group.turn, reason: "aborted" }), "Stopped");
+});
+
+test("a paged transcript still groups a turn whose start is outside the loaded window", () => {
+	const events = [
+		{ type: "tool/call", seq: 20, data: { turn: 2, callId: "command", name: "bash" } },
+		{ type: "assistant/message", seq: 21, data: { turn: 2, message: { content: [{ type: "text", text: "final answer" }] } } },
+		{ type: "turn/end", seq: 22, data: { turn: 2, reason: { kind: "completed" } } }
+	];
+	const { rows, turns } = mod.__test.eventTranscript(events, { eventCut: 3 }, true);
+	const group = mod.__test.transcriptGroups(rows, turns)[0];
+	assert.equal(group.turn.tools.get("command").name, "bash");
+	assert.equal(group.rows[0].text, "final answer");
+	assert.equal(mod.__test.completedProcessLabel(group.turn), "Completed");
+});
 
 test("the event snapshot is identity-stable between log changes", () => {
 	const entries = [{ event: { type: "user/message", data: { content: [] } } }];
@@ -754,6 +808,26 @@ test("context injections and host reminders never render as user messages", () =
 	assert.deepEqual(mod.__test.rowsFromEvents(mixed, 0)[0].text, "real question");
 });
 
+test("only context injected into the side turn appears in its process and stays out of forwarded answers", () => {
+	const event = (type, seq, data) => ({ type, seq, data });
+	const message = (kind, text) => ({ source: { kind }, content: [{ type: "text", text }] });
+	const { rows } = mod.__test.eventTranscript([
+		event("turn/start", 1, { turn: 1 }),
+		event("user/message", 2, message("runtime-context", "Inherited runtime information")),
+		event("session/end-seed", 3, { inherited: true }),
+		event("turn/start", 4, { turn: 2 }),
+		event("user/message", 5, message("user", "Side question")),
+		event("developer/message", 6, { message: message("runtime-context", "Side runtime information") }),
+		event("user/message", 7, message("time-context", "Side time information")),
+		event("assistant/message", 8, { message: { content: [{ type: "text", text: "Side answer" }] } })
+	], {}, false);
+	assert.deepEqual(rows.map((row) => [row.kind, row.turn, row.source]), [
+		["user", 2, undefined], ["context", 2, "runtime-context"], ["context", 2, "time-context"], ["assistant", 2, undefined]
+	]);
+	assert.deepEqual(mod.__test.sideDiscussion(rows), [{ question: "Side question", answer: "Side answer" }]);
+	assert.equal(mod.__test.processSummary(new Map(), rows.filter((row) => row.kind === "context")), "Injected context");
+});
+
 
 test("the runtime bookkeeping lines are stripped from user turns", () => {
 	const noisy = [
@@ -777,16 +851,185 @@ test("leading blank lines around the metadata are also removed", () => {
 });
 
 
-test("only threads with a composer-typed message count as real conversations", () => {
-	const events = [
-		{ type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "hello" }] } }
-	];
-	const live = { eventSource: { getSnapshot: () => ({ entries: events.map((event) => ({ event })) }) } };
-	const untouched = { eventSource: { getSnapshot: () => ({ entries: [
-		{ event: { type: "user/message", data: { source: { kind: "plugin:x" }, content: [{ type: "text", text: "<system-reminder>s</system-reminder>" }] } } }
-	] }) } };
-	assert.equal(mod.__test.hasOwnUserMessage(live), true);
-	assert.equal(mod.__test.hasOwnUserMessage(untouched), false);
-	assert.equal(mod.__test.hasOwnUserMessage(undefined), false);
+test("sending to a restored side chat removes only pending entries proven to come from the parent", async () => {
+	const splice = (seq, ...ids) => ({ type: "agent/inbox/spliced", seq, data: {
+		inserted: ids.map((id) => ({ id, content: [{ type: "text", text: "same message" }] }))
+	} });
+	const marker = { type: "session/end-seed", seq: 9, data: { inherited: true } };
+	const own = splice(10, "side-draft");
+	let window = { entries: [{ event: own }], hasMore: true };
+	const mutations = [];
+	const session = {
+		projections: { faceOf: (key) => {
+			assert.equal(key, "inbox");
+			return { getSnapshot: () => ({
+				"next-turn": [{ id: "parent-queued" }, { id: "side-draft" }],
+				"next-step": [{ id: "parent-steering" }]
+			}) };
+		} },
+		loadOlder: async () => {
+			window = {
+				entries: [splice(7, "parent-queued", "no-longer-pending"), splice(8, "parent-steering"), marker, own]
+					.map((event) => ({ event })),
+				hasMore: false
+			};
+		},
+		updateQueue: async (id, action) => {
+			mutations.push([id, action]);
+			return { ok: true };
+		}
+	};
+	await mod.__test.removeInheritedInboxEntries(session, { getSnapshot: () => window }, { eventCut: 9 });
+	assert.deepEqual(mutations, [["parent-queued", { kind: "remove" }], ["parent-steering", { kind: "remove" }]]);
 });
 
+test("an untraceable pending entry prevents sending without changing the queue", async () => {
+	const marker = { type: "session/end-seed", seq: 2, data: { inherited: true } };
+	const window = { entries: [{ event: marker }], hasMore: true };
+	const session = {
+		projections: { faceOf: () => ({ getSnapshot: () => ({ "next-turn": [{ id: "unverified" }] }) }) },
+		loadOlder: async () => {},
+		updateQueue: () => assert.fail("unverified entries must stay in the inbox")
+	};
+	await assert.rejects(mod.__test.removeInheritedInboxEntries(session, { getSnapshot: () => window }, {}));
+});
+
+test("side chat status distinguishes waiting, retrying, reasoning and a tool call", () => {
+	const event = (type, data = {}) => ({ type, data });
+	const { sideActivity } = mod.__test;
+	assert.equal(sideActivity([event("turn/start"), event("request/header")], 0), "Analyzing the request");
+	assert.match(sideActivity([event("request/header"), event("llm/retry")], 0), /Retrying the model/);
+	assert.equal(sideActivity([event("llm/retry"), event("assistant/live-chunk", {
+		chunk: { type: "reasoning-delta", text: "Analysis in progress." }
+	})], 0), "Analyzing the request");
+	assert.match(sideActivity([event("tool/call", { name: "run_code" })], 0), /Running code/);
+	const tool = event("tool/ptc-dispatch-start", { name: "bash", arguments: { description: "read the fixture" } });
+	assert.match(sideActivity([tool], 0, "standard"), /Running commands.*read the fixture/);
+	assert.doesNotMatch(sideActivity([tool], 0, "compact"), /read the fixture/);
+	const tools = new Map([["code", { name: "run_code" }]]);
+	assert.equal(sideActivity([event("tool/call", { name: "run_code" }), event("tool/result")], 0, "standard", tools),
+		"Ran code, thinking about the next step");
+	assert.doesNotMatch(sideActivity([event("tool/call", { name: "parent" })], 1), /parent/);
+});
+
+test("queued text and attachments stay scoped and disappear once the same message is admitted", () => {
+	const prompt = { id: "side", source: { kind: "user" }, content: [
+		{ type: "file", attachment: { name: "notes.txt" } }
+	] };
+	const inherited = { ...prompt, id: "parent" };
+	const inbox = { "next-turn": [inherited, prompt] };
+	const events = [
+		{ type: "agent/inbox/spliced", data: { inserted: [inherited] } },
+		{ type: "agent/inbox/spliced", data: { inserted: [prompt] } }
+	];
+	const pending = mod.__test.queuedSideRows(events, 1, inbox);
+	assert.equal(pending.length, 1);
+	assert.equal(pending[0].key, "queued:side");
+	assert.equal(pending[0].attachments[0], "notes.txt");
+	const admission = { type: "user/message", data: prompt };
+	assert.equal(mod.__test.queuedSideRows([...events, admission], 1, inbox).length, 0);
+	const rows = mod.__test.rowsFromEvents([
+		{ type: "turn/start" }, admission, { type: "turn/end", data: { reason: { kind: "completed" } } }
+	], 0);
+	assert.equal(rows[0].attachments[0], "notes.txt");
+	assert.equal(mod.__test.sideDiscussion(rows)[0].question, "notes.txt");
+	assert.match(rows[1].text, /without a text reply/);
+});
+
+test("side attachments use the child's native upload receipts and fail before submission when refused", async () => {
+	const results = [];
+	const image = { name: "preview.png", type: "image/png" };
+	const notes = { name: "notes.txt", type: "text/plain" };
+	const uploader = {
+		upload: async (id, file, name) => {
+			results.push(["file", id, file, name]);
+			return { ok: true, value: { receiptId: "file-receipt" } };
+		},
+		uploadImage: async (id, file, mime, name) => {
+			results.push(["image", id, file, mime, name]);
+			return { ok: true, value: { receiptId: "image-receipt" } };
+		}
+	};
+	const parts = await mod.__test.uploadSideFiles(uploader, "child", [{ file: notes }, { file: image }]);
+	assert.deepEqual(results, [
+		["file", "child", notes, "notes.txt"], ["image", "child", image, "image/png", "preview.png"]
+	]);
+	assert.equal(parts.map(({ type, receiptId }) => type + "/" + receiptId).join(","), "file/file-receipt,file/image-receipt");
+	await assert.rejects(
+		mod.__test.uploadSideFiles({ upload: async () => ({ ok: false, error: { message: "Rejected" } }) }, "child", [{ file: notes }]),
+		/notes.txt.*Rejected/
+	);
+});
+
+test("real DSH stream chunks render immediately and reasoning never becomes answer text", () => {
+	const event = (type, seq, data) => ({ type, seq, data });
+	const question = event("user/message", 101, { source: { kind: "user" }, content: [{ type: "text", text: "question" }] });
+	const chunk = (text, seq) => event("assistant/live-chunk", seq, { attemptId: "a", chunk: { type: "text-delta", text } });
+	const reasoningChunk = event("assistant/live-chunk", 102, {
+		attemptId: "a", chunk: { type: "reasoning-delta", text: "Reasoning in progress." }
+	});
+	const live = mod.__test.eventTranscript([question, reasoningChunk, chunk("stream", 102), chunk("ed", 102)], { eventCut: 100 }, true).rows;
+	assert.equal(live.at(-1).text, "streamed");
+	assert.equal(live.at(-1).reasoning, "Reasoning in progress.");
+	assert.equal(live.at(-1).streaming, true);
+	assert.equal(mod.__test.sideDiscussion(live)[0].answer, "");
+	const answer = event("assistant/message", 102, { message: { content: [
+		{ type: "reasoning", text: "private reasoning" }, { type: "text", text: "final answer" }
+	] } });
+	const rows = mod.__test.eventTranscript([question, answer, event("turn/end", 103, { reason: { kind: "completed" } })], {}, false).rows;
+	assert.equal(rows[1].reasoning, "private reasoning");
+	assert.equal(rows[1].text, "final answer");
+	assert.equal(mod.__test.sideDiscussion(rows)[0].answer, "final answer");
+	const interrupted = [...rows, { kind: "notice", incomplete: true }];
+	assert.equal(mod.__test.sideDiscussion(interrupted)[0].answer, "");
+	const retained = mod.__test.rowsFromEvents([question, reasoningChunk, chunk("partial", 102), answer], 0);
+	assert.equal(retained.filter(({ kind }) => kind === "assistant").length, 1);
+	assert.equal(retained.at(-1).text, "final answer");
+});
+
+test("forwarding accepts quotation marks and literal marker text", () => {
+	const title = 'A "quoted" question';
+	const body = 'literal </side-chat> and &quot;';
+	const text = '<side-chat source="' + mod.__test.escapeForward(title) + '">\n'
+		+ mod.__test.escapeForward(body) + '\n</side-chat>';
+	const result = mod.__test.forwardMarkerRule.match(text, 0);
+	assert.equal(result.end, text.length);
+	assert.deepEqual(result.data, { title, body });
+});
+
+test("selection is connected to the DSH interaction registry", () => {
+	const { ctx, calls } = fakeContext();
+	const previousGet = ctx.get;
+	let handler;
+	let rule;
+	ctx.get = (name) => name === "uiConversation" ? {
+		interactions: { register: (definition) => { handler = definition; } },
+		userText: { register: (definition) => { rule = definition; } }
+	} : previousGet(name);
+	mod.apply(ctx);
+	const selection = calls.registers.find((entry) => entry.options.name === "conversation.chat.text-interaction");
+	assert.equal(selection.options.key, handler.id);
+	assert.equal(selection.options.inject("parent").sessionId, "parent");
+	assert.equal(rule.id, "sidechat");
+	let opened = 0;
+	const open = () => { opened += 1; };
+	handler.onInteraction({ trigger: "selection", hasSelection: false, open });
+	handler.onInteraction({ trigger: "selection", hasSelection: true, open });
+	assert.equal(opened, 1);
+});
+
+test("only a side chat's own question registers it as used", () => {
+	const input = (seq, kind, text) => ({ type: "user/message", seq, data: {
+		source: { kind }, content: [{ type: "text", text }]
+	} });
+	const events = [
+		input(1, "user", "inherited question"),
+		{ type: "session/end-seed", seq: 2, data: { inherited: true } },
+		input(3, "plugin:x", "host reminder")
+	];
+	assert.equal(mod.__test.sideDiscussion(mod.__test.eventTranscript(events, {}, false).rows).length, 0);
+	events.push(input(4, "user", "side chat question"));
+	const discussion = mod.__test.sideDiscussion(mod.__test.eventTranscript(events, {}, false).rows);
+	assert.equal(discussion.length, 1);
+	assert.equal(discussion[0].question, "side chat question");
+});

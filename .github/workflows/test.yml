@@ -1,0 +1,43 @@
+name: Side chat tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DSH_VERSION: 0.2.2-rc.5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Check the plugin and run unit tests
+        run: |
+          node --check lib/client.js
+          npm test
+      - name: Install the DSH harness and Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/sidechat-dsh" --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION"
+          echo "DSH_BIN=$RUNNER_TEMP/sidechat-dsh/node_modules/.bin/dsh" >> "$GITHUB_ENV"
+          npx playwright install --with-deps chromium
+      - name: Run DSH end-to-end tests
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: sidechat-test-results
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7

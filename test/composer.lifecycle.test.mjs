@@ -7,7 +7,7 @@ const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8"
 
 // Render one actual component at a time. Keep each render's event handlers so
 // tests can dispatch two UI actions before React would commit the next render.
-function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelViews = {}, fresh = false } = {}) {
+function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelViews = {}, fresh = false, fork, create, permissionCatalog, riskConfirmation } = {}) {
 	let definition;
 	let active;
 	let storageBlocked = false;
@@ -67,7 +67,7 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 		clearTimeout,
 		requestAnimationFrame: (callback) => callback(),
 	});
-	const mod = definition.factory(() => react);
+	const mod = definition.factory((id) => id === "react" ? react : { RiskConfirmation: riskConfirmation });
 	const registrations = new Map();
 	let current = "parent";
 	const listSnapshot = { byId: {}, ids: [] };
@@ -79,7 +79,8 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 		get: (name) => ({
 			conversation: { input: { for: () => hostInput } },
 			sidebarRight: sidebar,
-			"remote.session": modelRpc
+			"remote.session": modelRpc,
+			"remote.permissionPresets": permissionCatalog && { catalog: async () => ({ ok: true, value: { options: permissionCatalog } }) }
 		})[name],
 		provide: (_name, service) => { open = service.open; return () => {}; },
 		sessions: {
@@ -142,10 +143,11 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 			for (const listener of listeners) listener();
 		};
 	}
-	ctx.sessions.fork = async ({ sessionId }) => {
+	ctx.sessions.fork = fork ?? (async ({ sessionId }) => {
 		assert.equal(sessionId, "parent");
 		return "side-a";
-	};
+	});
+	ctx.sessions.create = create;
 	ctx.sessions.binding = (id) => bindings[id];
 	const mountPanel = () => renderComponent(panel, {
 		ctx, sessionId: "parent", useTabInfo: () => ({
@@ -174,6 +176,7 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 		setCurrent: (id) => { current = id; },
 		importDraft: (text) => open("parent", text),
 		importQuote: (text) => mod.__test.openSideChat(ctx, "parent", "", text),
+		newQuote: (text) => mod.__test.openSideChat(ctx, "parent", "", text, { childId: "" }),
 		switchTo: (id) => mod.__test.openSideChat(ctx, "parent", "", "", { childId: id }),
 		blockStorage: (value) => { storageBlocked = value; },
 		render(opts = {}) {
@@ -226,6 +229,47 @@ test("a rapid Enter and click before the next render queue one prompt", async ()
 	assert.equal(calls[0][0][0].text, "question");
 	assert.equal(calls[0][1], "queue");
 	assert.equal(field(view.render()).props.value, "");
+});
+
+test("IME confirmation and Shift+Enter do not submit the draft", async () => {
+	const f = fixture();
+	const prompts = [];
+	f.session.prompt = async (...args) => { prompts.push(args); return { ok: true }; };
+	const view = f.render();
+	field(view.render()).props.onChange({ target: { value: "侧聊问题" } });
+	let prevented = 0;
+	for (const keyboard of [{ nativeEvent: { isComposing: true } }, { keyCode: 229 }, { shiftKey: true }]) {
+		field(view.render()).props.onKeyDown({ key: "Enter", ...keyboard, preventDefault: () => { prevented += 1; } });
+	}
+	assert.equal(prevented, 0);
+	assert.deepEqual(prompts, []);
+	assert.equal(field(view.render()).props.value, "侧聊问题");
+
+	field(view.render()).props.onKeyDown(enter);
+	await flush();
+	assert.equal(prompts.length, 1);
+	assert.equal(prompts[0][0][0].text, "侧聊问题");
+});
+
+test("a refused stop leaves the draft intact and can be retried in the same child", async () => {
+	const f = fixture();
+	let calls = 0;
+	f.session.cancel = async () => ++calls === 1
+		? { ok: false, error: { message: "try stopping again" } }
+		: { ok: true };
+	f.sideB.cancel = async () => { assert.fail("stop must target the displayed child"); };
+	const view = f.render({ running: true });
+	const stop = () => find(view.render(), (node) => node.props["aria-label"] === "Stop");
+	const error = () => find(view.render(), (node) => node.children[0] === "try stopping again");
+	field(view.render()).props.onChange({ target: { value: "next message" } });
+	stop().props.onClick();
+	await flush();
+	assert.ok(error());
+	assert.equal(storedText(f, "side-a"), "next message");
+	stop().props.onClick();
+	await flush();
+	assert.equal(error(), null);
+	assert.equal(calls, 2);
 });
 
 test("a successful send does not erase a newer draft typed while waiting", async () => {
@@ -489,4 +533,124 @@ test("a new fork inherits the parent model and effort once", async () => {
 	assert.deepEqual(f.modelCalls.map((request) => ({ ...request })), [{
 		sessionId: "side-a", provider: "fixture", model: "parent-A", reasoningEffort: "high"
 	}]);
+});
+
+test("a rejected fork reports the host error, then Retry creates just one child", async () => {
+	let forks = 0;
+	let creates = 0;
+	const f = fixture({
+		fresh: true,
+		fork: async () => {
+			forks += 1;
+			if (forks === 1) throw Object.assign(new Error("offline"), { rpcError: { code: "gateway/internal" } });
+			return "side-a";
+		},
+		create: async () => { creates += 1; return "side-b"; }
+	});
+	await flush();
+	const error = find(f.panelBody(), (node) => node.props.role === "alert");
+	assert.ok(error);
+	find(error, (node) => node.type === "button").props.onClick();
+	f.panelBody();
+	await flush();
+	assert.equal(f.composer.props.childId, "side-a");
+	assert.equal(forks, 2);
+	assert.equal(creates, 0, "an arbitrary RPC failure must not silently drop context");
+});
+
+test("closing and restoring an in-flight fork reuses its child", async () => {
+	const wait = deferred();
+	let forks = 0;
+	const f = fixture({ fresh: true, fork: () => { forks += 1; return wait.promise; } });
+	f.reopenPanel();
+	wait.resolve("side-a");
+	await flush();
+	assert.equal(f.composer.props.childId, "side-a");
+	assert.equal(forks, 1);
+});
+
+test("a new selection in a used side chat is imported into the new fork", async () => {
+	const f = fixture({ fork: async () => "side-b" });
+	const first = f.render();
+	field(first.render()).props.onChange({ target: { value: "first draft" } });
+	f.newQuote("new selection");
+	f.panelBody();
+	f.panelBody();
+	await flush();
+	const second = f.render({ childId: "side-b" });
+	assert.equal(field(second.render()).props.value, "");
+	assert.ok(find(second.render(), (node) => node.type === "blockquote"));
+	assert.equal(field(first.render()).props.value, "first draft");
+	assert.equal(find(first.render(), (node) => node.type === "blockquote"), null);
+});
+
+test("the permission picker applies a normal preset once and preserves native confirmation", async () => {
+	const f = fixture({ permissionCatalog: [
+		{ value: "read-only", name: "Read Only" },
+		{ value: "danger-full-access", name: "Full Access" }
+	] });
+	const commands = [];
+	f.session.command = async (command) => { commands.push(command); return { ok: true, value: { matched: true } }; };
+	const frame = f.render();
+	const control = (tree) => find(tree, (node) => node.props.title === "Permission level for this side chat");
+	control(frame.render()).props.onClick();
+	await flush();
+	const menu = frame.render();
+	const readOnly = find(menu, (node) => node.props.role === "menuitem" && node.children[0] === "Read Only");
+	const fullAccess = find(menu, (node) => node.props.role === "menuitem" && node.children[0] === "Full Access");
+	assert.equal(fullAccess.props.disabled, true);
+	readOnly.props.onClick();
+	await flush();
+	assert.deepEqual(commands, ["/permission read-only"]);
+	assert.equal(control(frame.render()).children[0].children[0], "Read Only");
+});
+
+test("Auto Review requires acknowledgment before sending a single command to the displayed child", async () => {
+	const RiskConfirmation = () => null;
+	const f = fixture({ riskConfirmation: RiskConfirmation, permissionCatalog: [{ value: "auto", name: "auto" }] });
+	const view = f.render();
+	const wait = deferred();
+	const commands = [];
+	f.session.command = (line) => { commands.push(line); return wait.promise; };
+	f.sideB.command = async () => assert.fail("a different child must not receive the permission command");
+	const control = () => find(view.render(), (node) => node.props.title === "Permission level for this side chat");
+	const dialog = () => find(view.render(), (node) => node.type === RiskConfirmation);
+
+	control().props.onClick();
+	await flush();
+	const option = find(view.render(), (node) => node.props.role === "menuitem" && node.children[0] === "Auto Review");
+	assert.equal(option.props.disabled, false);
+	option.props.onClick();
+	assert.equal(dialog().props.acknowledged, false);
+	dialog().props.onConfirm();
+	assert.deepEqual(commands, []);
+	dialog().props.onCancel();
+	assert.equal(dialog(), null);
+	assert.deepEqual(commands, []);
+
+	control().props.onClick();
+	find(view.render(), (node) => node.props.role === "menuitem").props.onClick();
+	dialog().props.onAcknowledgedChange(true);
+	const { onConfirm } = dialog().props;
+	onConfirm();
+	onConfirm();
+	assert.deepEqual(commands, ["/permission auto"]);
+	wait.resolve({ ok: false, error: { message: "not available" } });
+	await flush();
+	assert.equal(control().children[0].children[0], "Permission");
+	assert.ok(find(view.render(), (node) => node.props.role === "alert" && node.children[0] === "Could not switch the permission level"));
+});
+
+test("a host without a risk confirmation cannot apply Auto Review from the side picker", async () => {
+	const f = fixture({ permissionCatalog: [{ value: "auto", name: "auto" }] });
+	const view = f.render();
+	const commands = [];
+	f.session.command = async (line) => { commands.push(line); return { ok: true, value: { matched: true } }; };
+	find(view.render(), (node) => node.props.title === "Permission level for this side chat").props.onClick();
+	await flush();
+	const option = find(view.render(), (node) => node.props.role === "menuitem" && node.children[0] === "Auto Review");
+	assert.equal(option.props.disabled, true);
+	option.props.onClick();
+	await flush();
+	assert.deepEqual(commands, []);
 });
