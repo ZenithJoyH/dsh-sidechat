@@ -300,7 +300,11 @@ test("counts background jobs only for the side chat that started them", async ({
 	const side = ui(page);
 	await sendMain(page, prompts.background);
 	await expect(side.mainTranscript.getByText(answers.background, { exact: true }).first()).toBeVisible();
-	await expect(page.getByRole("button", { name: "1 background job", exact: true })).toBeVisible();
+	// DSH 0.4 moved the background-job list from a composer badge to the Session panel.
+	await page.getByRole("button", { name: "Session panel" }).click();
+	await expect(page.getByRole("button", { name: /Background jobs/ })).toBeVisible();
+	await expect(page.getByText("1 total", { exact: true })).toBeVisible();
+	await page.getByRole("button", { name: "Session panel" }).click();
 
 	await startSide(page);
 	const jobs = side.panel.locator('[data-dsh-sidechat-stat="jobs"]');
@@ -595,4 +599,15 @@ test.describe("with the DSH auto-review integration", () => {
 		await expect(permission).toHaveText(/Auto Review/);
 		await expect(parentPermission).toBeVisible();
 	});
+});
+
+test("selecting a second model changes only the side conversation", async ({ page, dsh }) => {
+	await beginMain(page, dsh);
+	await startSide(page);
+	const { panel } = ui(page);
+	const picker = panel.locator(".dsh-sidechat-chip-model");
+	await picker.click();
+	await panel.getByText("Second Choice", { exact: true }).click();
+	await expect(picker).toContainText(/Second Choice|qa-second/);
+	await expect(page.getByRole("button", { name: "Select model, current Fixture Chat" })).toBeVisible();
 });

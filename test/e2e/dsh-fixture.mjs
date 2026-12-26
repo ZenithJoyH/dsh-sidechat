@@ -288,13 +288,14 @@ export async function startHarness({ autoReview = false, ptc = false, freshTimeC
 				...(freshTimeContext ? [{ insert: [{
 					id: "sidechat-test-time-context", name: "@deepseek-ai/dsh-time-context", config: { refreshIntervalMs: 0 }
 				}] }] : []),
-				...(ptc ? [
-					{ id: "tool-executor-native", disabled: true },
-					{ id: "tool-executor-ptc", disabled: false },
-				] : []),
+				// DSH 0.4 chooses PTC through the agent preset; the old tool-executor rows are gone.
+				...(ptc ? [{ id: "agent-preset-registry", config: { default: "ptc" } }] : []),
 				{ id: "llm-pi-ai", config: { providers: {
 					[provider]: { apiKeyEnv: "SIDECHAT_TEST_PROVIDER_KEY", api: "openai-completions",
-						baseURL: llm.url, models: [{ id: model, name: "Fixture Chat", input: ["text", "image"] }] },
+						baseURL: llm.url, models: [
+							{ id: model, name: "Fixture Chat", input: ["text", "image"] },
+							{ id: "qa-second", name: "Second Choice", input: ["text"] },
+						] },
 				} } },
 			])),
 		]);

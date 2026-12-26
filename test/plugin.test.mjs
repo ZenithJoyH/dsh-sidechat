@@ -1033,3 +1033,17 @@ test("only a side chat's own question registers it as used", () => {
 	assert.equal(discussion.length, 1);
 	assert.equal(discussion[0].question, "side chat question");
 });
+
+test("current DSH exposes separately scoped model and session services", async () => {
+	const calls = [];
+	const groups = [{ id: "fixture", name: "Models", models: [{ id: "m", name: "Second Choice" }] }];
+	const services = {
+		"remote:models": { catalog: async () => ({ ok: true, value: { groups } }) },
+		"remote:session": { selectModel: async request => { calls.push(request); return { ok: true }; } },
+		remote: new Proxy({}, { get() { throw new Error("undeclared namespace"); } }),
+	};
+	const ctx = { get: key => services[key] };
+	assert.deepEqual(await mod.__test.loadModelCatalog(ctx), groups);
+	assert.equal(await mod.__test.selectSideModel(ctx, "child", "fixture", "m"), true);
+	assert.deepEqual(calls, [{ sessionId: "child", provider: "fixture", model: "m" }]);
+});

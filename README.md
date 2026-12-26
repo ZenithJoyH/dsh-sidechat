@@ -41,7 +41,7 @@ dsh plugin --profile web add link:/absolute/path/to/dsh-sidechat
 ```bash
 npm ci
 npx playwright install chromium
-npx --yes --package=@deepseek-ai/dsh@0.2.2-rc.5 -c 'npm run test:e2e'
+npx --yes --package=@deepseek-ai/dsh@0.4.0-alpha.1 -c 'npm run test:e2e'
 ```
 
 也可通过 `DSH_BIN` 指定已有的 DSH CLI，或设置 `PLAYWRIGHT_CHANNEL=chrome` 使用已安装的 Chrome。GitHub Actions 会在 Pull Request 和推送到 `main` 时运行两组测试，失败时保留浏览器追踪。
