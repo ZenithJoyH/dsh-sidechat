@@ -2,12 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { randomUUID } from "node:crypto";
 
 const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
 
 // Render one actual component at a time. Keep each render's event handlers so
 // tests can dispatch two UI actions before React would commit the next render.
-function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelViews = {}, fresh = false, fork, create, permissionCatalog, riskConfirmation } = {}) {
+function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelViews = {}, fresh = false, fork, create, permissionCatalog, modelCatalog, riskConfirmation } = {}) {
 	let definition;
 	let active;
 	let storageBlocked = false;
@@ -51,6 +52,7 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 		useCallback: (fn) => fn
 	};
 	runInNewContext(source, {
+		crypto: { randomUUID },
 		window: { __ModuleLoader__: { load(value) { definition = value; } } },
 		localStorage: {
 			get length() { return values.size; },
@@ -71,15 +73,22 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 	const registrations = new Map();
 	let current = "parent";
 	const listSnapshot = { byId: {}, ids: [] };
-	const sidebar = { focus() {}, active: () => ({ id: "tab" }), openTab() { assert.fail("live panel must be reused"); } };
+	const mounted = { id: "parent" };
+	const sidebar = { mounted: { getSnapshot: () => mounted.id }, focus() {}, active: () => ({ id: "tab" }), openTab() { assert.fail("live panel must be reused"); } };
 	let open;
 	const modelCalls = [];
+	const calls = { uploads: [] };
 	const modelRpc = { selectModel: async (request) => { modelCalls.push(request); return { ok: true }; } };
 	const ctx = {
 		get: (name) => ({
 			conversation: { input: { for: () => hostInput } },
+			fileUpload: {
+				upload: async (id, file, name) => { calls.uploads.push(["file", id, file, name]); return { ok: true, value: { receiptId: "notes-receipt", file: { attachmentId: "notes-id", name, bytes: file.size } } }; },
+				uploadImage: async (id, file, mime, name) => { calls.uploads.push(["image", id, file, mime, name]); return { ok: true, value: { receiptId: "image-receipt", image: { attachmentId: "image-id", mediaType: mime, bytes: file.size, width: 1, height: 1 } } }; }
+			},
 			sidebarRight: sidebar,
 			"remote.session": modelRpc,
+			"remote.models": modelCatalog && { catalog: async () => ({ ok: true, value: { groups: modelCatalog } }) },
 			"remote.permissionPresets": permissionCatalog && { catalog: async () => ({ ok: true, value: { options: permissionCatalog } }) }
 		})[name],
 		provide: (_name, service) => { open = service.open; return () => {}; },
@@ -165,7 +174,9 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 		assert.fail("host slot should render the side composer for " + id);
 	}
 	return {
-		native, values, session, sideB, panelBody, modelCalls,
+		native, values, session, sideB, panelBody, modelCalls, mounted, sidebar, ctx, calls, mod,
+		button: (nodes, label) => find(nodes, (n) => n.type === "button" && n.props["aria-label"] === label),
+		textField: field,
 		setModelView: (id, value) => setModelViews[id](value),
 		reopenPanel() {
 			panelFrame.unmount();
@@ -173,7 +184,7 @@ function fixture({ quote = "", draft = "", handoffId, values = new Map(), modelV
 			panelFrame.render();
 		},
 		get composer() { return findComposer("side-a"); },
-		setCurrent: (id) => { current = id; },
+		setCurrent: (id) => { current = id; mounted.id = id; },
 		importDraft: (text) => open("parent", text),
 		importQuote: (text) => mod.__test.openSideChat(ctx, "parent", "", text),
 		newQuote: (text) => mod.__test.openSideChat(ctx, "parent", "", text, { childId: "" }),
@@ -653,4 +664,61 @@ test("a host without a risk confirmation cannot apply Auto Review from the side 
 	option.props.onClick();
 	await flush();
 	assert.deepEqual(commands, []);
+});
+
+test("current shared model catalog feeds the picker and calls selectModel with the chosen group", async () => {
+	const modelCatalog = [{ id: "baai", name: "Baai", models: [{ id: "m1", name: "Current model" }] }];
+	const f = fixture({ modelCatalog });
+	const renderer = f.render();
+	const chip = find(renderer.render(), n => n.props.className?.includes("dsh-sidechat-chip-model"));
+	chip.props.onClick();
+	await flush();
+	const view = renderer.render();
+	const group = find(view.children.filter(Boolean), n => n.children?.includes("Baai"));
+	assert.ok(group, "current models.catalog() response renders its group");
+	const menu = find(view.children.filter(Boolean), n => n.props?.className === "dsh-sidechat-menu-panel");
+	const option = find(menu, n => n.type === "button" && n.children?.includes("Current model"));
+	assert.ok(option, "the group contains the current model choice");
+	option.props.onClick();
+	await flush();
+	const requests = f.modelCalls.map((request) => ({ ...request }));
+	assert.deepEqual(requests, [{ sessionId: "side-a", provider: "baai", model: "m1" }]);
+
+});
+
+test("unsupported image MIME types are rejected at intake and upload without demoting real files to generic upload", async () => {
+	const f = fixture();
+	const composer = f.render();
+	const picker = find(composer.render(), (n) => n.type === "input" && n.props.type === "file");
+	assert.ok(picker, "live file input exists");
+	const unsupported = { name: "sticker.avif", type: "image/avif", size: 9 };
+	const standardImage = { name: "preview.png", type: "image/png", size: 7 };
+	const notes = { name: "notes.txt", type: "text/plain", size: 5 };
+	picker.props.onChange({ currentTarget: { files: [unsupported, standardImage, notes], value: "C:\\fakepath\\mixed" } });
+	const afterPick = composer.render();
+	assert.match(find(afterPick, (n) => n.type === "div" && n.props.role === "alert").children.join(""), /sticker[.]avif/);
+	const labels = [];
+	const collect = (node) => {
+		if (Array.isArray(node)) { node.forEach(collect); return; }
+		if (!node || typeof node !== "object") return;
+		if (node.props?.className === "dsh-sidechat-file") labels.push(node.children[0].children.join(""));
+		collect(node.children);
+	};
+	collect(afterPick);
+	assert.deepEqual(labels, [standardImage.name, notes.name], "a mixed selection retains supported files and rejects only the unsupported image");
+	f.button(afterPick, "Send").props.onClick();
+	await flush();
+	const [imageCall, fileCall] = f.calls.uploads;
+	assert.equal(imageCall[0], "image");
+	assert.equal(imageCall[1], "side-a");
+	assert.equal(imageCall[2], standardImage);
+	assert.equal(imageCall[3], "image/png");
+	assert.equal(fileCall[0], "file");
+	assert.equal(fileCall[1], "side-a");
+	assert.equal(fileCall[2], notes);
+	assert.equal(fileCall[3], notes.name);
+	const sent = composer.render();
+	assert.equal(find(sent, (n) => n.type === "div" && n.props.role === "alert")?.children.join("") ?? "", "", "normal upload feedback clears the prior image warning");
+	await assert.rejects(f.mod.__test.uploadSideFiles(f.ctx.get("fileUpload"), "side-a", [{ file: unsupported }]), /sticker[.]avif/);
+	assert.equal(f.calls.uploads.length, 2, "neither intake nor fallback sends the unsupported image through upload()");
 });

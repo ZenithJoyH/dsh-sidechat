@@ -938,16 +938,18 @@ test("queued text and attachments stay scoped and disappear once the same messag
 
 test("side attachments use the child's native upload receipts and fail before submission when refused", async () => {
 	const results = [];
-	const image = { name: "preview.png", type: "image/png" };
-	const notes = { name: "notes.txt", type: "text/plain" };
+	const image = { name: "preview.png", type: "image/png", size: 7 };
+	const notes = { name: "notes.txt", type: "text/plain", size: 5 };
+	const fileReceipt = { receiptId: "file-receipt", file: { attachmentId: "file-id", name: notes.name, bytes: 5 } };
+	const imageReceipt = { receiptId: "image-receipt", image: { attachmentId: "image-id", mediaType: "image/png", bytes: 7, width: 1, height: 1 } };
 	const uploader = {
 		upload: async (id, file, name) => {
 			results.push(["file", id, file, name]);
-			return { ok: true, value: { receiptId: "file-receipt" } };
+			return { ok: true, value: fileReceipt };
 		},
 		uploadImage: async (id, file, mime, name) => {
 			results.push(["image", id, file, mime, name]);
-			return { ok: true, value: { receiptId: "image-receipt" } };
+			return { ok: true, value: imageReceipt };
 		}
 	};
 	const parts = await mod.__test.uploadSideFiles(uploader, "child", [{ file: notes }, { file: image }]);
@@ -959,6 +961,12 @@ test("side attachments use the child's native upload receipts and fail before su
 		mod.__test.uploadSideFiles({ upload: async () => ({ ok: false, error: { message: "Rejected" } }) }, "child", [{ file: notes }]),
 		/notes.txt.*Rejected/
 	);
+	await assert.rejects(mod.__test.uploadSideFiles({
+		uploadImage: async () => ({ ok: true, value: { receiptId: "missing-image" } }),
+	}, "child", [{ file: image }]), /preview[.]png/);
+	await assert.rejects(mod.__test.uploadSideFiles({
+		upload: async () => ({ ok: true, value: { receiptId: "missing-file" } }),
+	}, "child", [{ file: notes }]), /notes[.]txt/);
 });
 
 test("real DSH stream chunks render immediately and reasoning never becomes answer text", () => {
