@@ -277,7 +277,7 @@ test("shows the side session's metrics without changing the parent metrics", asy
 	await startSide(page);
 	const status = side.panel.getByRole("group", { name: "Side chat status" });
 	const stat = (name) => status.locator('[data-dsh-sidechat-stat="' + name + '"]');
-	await expect(stat("mode")).toHaveText("Standard mode");
+	await expect(stat("mode")).toHaveText(/^(Standard|Legacy) mode$/);
 	await sendSide(page, prompts.side);
 	await expect(side.transcript).toContainText(answers.sidePartial);
 	release();

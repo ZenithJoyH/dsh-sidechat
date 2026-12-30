@@ -288,8 +288,8 @@ export async function startHarness({ autoReview = false, ptc = false, freshTimeC
 				...(freshTimeContext ? [{ insert: [{
 					id: "sidechat-test-time-context", name: "@deepseek-ai/dsh-time-context", config: { refreshIntervalMs: 0 }
 				}] }] : []),
-				// DSH 0.4 chooses PTC through the agent preset; the old tool-executor rows are gone.
-				...(ptc ? [{ id: "agent-preset-registry", config: { default: "ptc" } }] : []),
+				// DSH 0.4.1 defaults new sessions to PTC; standard-mode cases must say so.
+				{ id: "agent-preset-registry", config: { default: ptc ? "ptc" : "standard", legacyEnabled: true } },
 				{ id: "llm-pi-ai", config: { providers: {
 					[provider]: { apiKeyEnv: "SIDECHAT_TEST_PROVIDER_KEY", api: "openai-completions",
 						baseURL: llm.url, models: [
